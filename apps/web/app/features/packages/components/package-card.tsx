@@ -137,7 +137,7 @@ export function PackageCard({
       {premium && (
         <div
           aria-hidden="true"
-          className="absolute inset-0 bg-star-pattern opacity-[0.07] invert pointer-events-none"
+          className="absolute inset-0 bg-star-pattern opacity-[0.07] pointer-events-none text-white"
         />
       )}
 

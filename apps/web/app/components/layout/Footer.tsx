@@ -64,7 +64,7 @@ export function Footer() {
       <div className="bg-primary text-white relative overflow-hidden">
         <div
           aria-hidden="true"
-          className="absolute inset-0 bg-star-pattern opacity-[0.06] invert pointer-events-none"
+          className="absolute inset-0 bg-star-pattern opacity-[0.06] pointer-events-none text-white"
         />
         <div className="relative mx-auto max-w-7xl px-6 sm:px-8 lg:px-12 pt-14 pb-28 md:pb-14 grid gap-12 sm:grid-cols-2 lg:grid-cols-12 text-left">
           {/* Brand */}

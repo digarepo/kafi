@@ -567,7 +567,7 @@ export function Pricing() {
           <Card className="flex flex-col justify-between rounded-2xl border-none bg-primary p-7 relative text-primary-foreground dark:text-foreground shadow-elevated overflow-hidden">
             <div
               aria-hidden="true"
-              className="absolute inset-0 bg-star-pattern opacity-[0.07] pointer-events-none invert"
+              className="absolute inset-0 bg-star-pattern opacity-[0.07] pointer-events-none text-white"
             />
             <div className="space-y-4 relative z-10">
               <div className="space-y-1">

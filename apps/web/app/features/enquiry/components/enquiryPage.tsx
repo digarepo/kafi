@@ -38,7 +38,7 @@ export default function EnquiryPage() {
     topicParam === 'custom-package' ? 'Custom / Group Package' : undefined;
 
   return (
-    <main className="min-h-screen bg-background text-foreground">
+    <main id="main-content" className="min-h-screen bg-background text-foreground">
       <section className="relative overflow-hidden pt-32 pb-14 md:pb-16">
         <div
           aria-hidden="true"
