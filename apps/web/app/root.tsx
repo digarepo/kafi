@@ -12,8 +12,6 @@ import type { Route } from './+types/root';
 import './app.css';
 import { ThemeProvider } from '@ui/providers/theme-provider';
 import { UIConfigProvider } from '@ui/providers/ui-config-provider';
-import { Navbar } from './components/layout/Navbar';
-import { Footer } from './components/layout/Footer';
 import { captureAttribution } from './lib/attribution';
 import { trackPageView } from './lib/analytics';
 
@@ -22,14 +20,6 @@ import { trackPageView } from './lib/analytics';
 // before any user-triggered toast (form submissions, etc.).
 const Toaster = lazy(() =>
   import('@ui/components/ui/sonner').then((m) => ({ default: m.Toaster })),
-);
-
-// Lazy-load the mobile menu so the Sheet component (and its @base-ui/react
-// dialog dependency) is not part of the initial bundle on every page.
-const MobileBottomNav = lazy(() =>
-  import('./components/layout/MobileMenu').then((m) => ({
-    default: m.MobileBottomNav,
-  })),
 );
 
 // Default meta as a safety net. Route-level meta() functions override these.
@@ -58,25 +48,11 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <link rel="preconnect" href={import.meta.env.VITE_API_URL} />
         <link rel="dns-prefetch" href={import.meta.env.VITE_API_URL} />
 
-        {/* Preload critical font weights — body text, bold, and headings.
-            All three are used above the fold on every page. */}
+        {/* Preload the DM Sans variable font — single file covering all
+            weights used across body and headings on every page. */}
         <link
           rel="preload"
-          href="/fonts/inter-400.woff2"
-          as="font"
-          type="font/woff2"
-          crossOrigin="anonymous"
-        />
-        <link
-          rel="preload"
-          href="/fonts/inter-700.woff2"
-          as="font"
-          type="font/woff2"
-          crossOrigin="anonymous"
-        />
-        <link
-          rel="preload"
-          href="/fonts/montserrat-700.woff2"
+          href="/fonts/dm-sans.woff2"
           as="font"
           type="font/woff2"
           crossOrigin="anonymous"
@@ -118,20 +94,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
       <body>
         <UIConfigProvider style="nova">
           <ThemeProvider defaultTheme="system">
-            <a
-              href="#main-content"
-              className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-100 focus:rounded-lg focus:bg-background focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow-elevated focus:border focus:border-border"
-            >
+            <a href="#main-content" className="skip-link">
               Skip to content
             </a>
-            <Navbar />
             {children}
             <Suspense fallback={null}>
               <Toaster richColors position="top-right" duration={3000} />
-            </Suspense>
-            <Footer />
-            <Suspense fallback={null}>
-              <MobileBottomNav />
             </Suspense>
           </ThemeProvider>
         </UIConfigProvider>
