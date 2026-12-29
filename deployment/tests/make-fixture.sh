@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# make-fixture.sh <dest-dir> [variant]
-# Builds a fake kafi-staging-deploy artifact (zip) plus the API response
-# fixtures needed by the pull-deploy tests.
+# make-fixture.sh <dest-dir> [variant] [env] [ref]
+# Builds a fake deployment artifact (zip) plus the API response fixtures
+# needed by the pull-deploy tests.
+#   env     staging (default) | production — controls manifest environment,
+#           artifact name and default branch
+#   ref     branch the artifact was "built" from (default: dev for staging,
+#           main for production) — use a wrong value to test branch rejection
 # Variants:
 #   ok            valid artifact (default)
 #   wrong-env     manifest environment is "production"
@@ -16,6 +20,14 @@ set -euo pipefail
 
 DEST="$1"
 VARIANT="${2:-ok}"
+FIXENV="${3:-staging}"
+FIXREF="${4:-}"
+if [ -z "$FIXREF" ]; then
+  case "$FIXENV" in
+    production) FIXREF="main" ;;
+    *) FIXREF="dev" ;;
+  esac
+fi
 SHA="abcdef1234567890abcdef1234567890abcdef12"
 RUN_ID=424242
 ARTIFACT_ID=98765
@@ -193,8 +205,14 @@ build_tree "$TREE"
 pack_tree "$TREE" "$PAYLOAD" "$VARIANT"
 
 # --- manifest ----------------------------------------------------------------
-ENV="staging"
-[ "$VARIANT" = "wrong-env" ] && ENV="production"
+ENV="$FIXENV"
+# wrong-env: flip the manifest environment to the other one
+if [ "$VARIANT" = "wrong-env" ]; then
+  case "$FIXENV" in
+    production) ENV="staging" ;;
+    *) ENV="production" ;;
+  esac
+fi
 
 web_sum="$(sha256_of "$PAYLOAD/web.tar.gz")"
 admin_sum="$(sha256_of "$PAYLOAD/admin.tar.gz")"
@@ -209,7 +227,7 @@ cat > "$PAYLOAD/manifest.json" <<EOF
   "environment": "$ENV",
   "repository": "digarepo/kafi",
   "sha": "$SHA",
-  "ref": "dev",
+  "ref": "$FIXREF",
   "runId": $RUN_ID,
   "runAttempt": 1,
   "builtAt": "2026-12-26T00:00:00Z",
@@ -253,17 +271,17 @@ esac
 
 # --- API response fixtures ----------------------------------------------------
 cat > "$DEST/run.json" <<EOF
-{"id": $RUN_ID, "name": "Prepare Staging Artifacts", "head_branch": "dev", "head_sha": "$SHA", "status": "completed", "conclusion": "success"}
+{"id": $RUN_ID, "name": "Prepare Artifacts", "head_branch": "$FIXREF", "head_sha": "$SHA", "status": "completed", "conclusion": "success"}
 EOF
 
 cat > "$DEST/runs.json" <<EOF
-{"total_count": 1, "workflow_runs": [{"id": $RUN_ID, "name": "Prepare Staging Artifacts", "head_branch": "dev", "head_sha": "$SHA", "status": "completed", "conclusion": "success"}]}
+{"total_count": 1, "workflow_runs": [{"id": $RUN_ID, "name": "Prepare Artifacts", "head_branch": "$FIXREF", "head_sha": "$SHA", "status": "completed", "conclusion": "success"}]}
 EOF
 
 cat > "$DEST/artifacts.json" <<EOF
-{"total_count": 1, "artifacts": [{"id": $ARTIFACT_ID, "node_id": "x", "name": "kafi-staging-deploy", "size_in_bytes": 1000, "archive_download_url": "https://api.github.com/repos/digarepo/kafi/actions/artifacts/$ARTIFACT_ID/zip"}]}
+{"total_count": 1, "artifacts": [{"id": $ARTIFACT_ID, "node_id": "x", "name": "kafi-$FIXENV-deploy", "size_in_bytes": 1000, "archive_download_url": "https://api.github.com/repos/digarepo/kafi/actions/artifacts/$ARTIFACT_ID/zip"}]}
 EOF
 
 echo "$SHA" > "$DEST/fixture-sha"
 echo "$RUN_ID" > "$DEST/fixture-run-id"
-echo "fixture built: $VARIANT"
+echo "fixture built: $VARIANT env=$FIXENV ref=$FIXREF"
