@@ -71,7 +71,6 @@ jobs:
           echo
           echo "Timestamp (UTC):"
           date -u
-          ssh ${{ secrets.CPANEL_USER }}@${{ secrets.CPANEL_HOST }}
 
       # ---------------------------------------------------------------
       # 1. Determine which deployable apps changed since the last deploy
