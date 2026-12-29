@@ -1,0 +1,172 @@
+name: Prepare Staging Artifacts
+
+# Pull-based deployment, phase 1: build complete, independently deployable
+# staging packages on GitHub runners and publish them as workflow artifacts.
+# No SSH/SCP connectivity to cPanel is required. The server-side script
+# (deployment/pull-deploy.sh) downloads these artifacts over outbound HTTPS
+# using the GitHub REST API.
+#
+# Packages are always complete: full builds with production node_modules
+# bundled, regardless of dependency-hash state. Reproducibility over
+# incremental optimization, per the initial implementation scope.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch/ref to build (must be dev or a descendant)
+        required: true
+        default: dev
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-staging-artifacts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment: staging
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Note artifact scope
+        run: |
+          echo "Building STAGING artifacts from ref '${{ inputs.ref }}' (${{ github.sha }})."
+          echo "These artifacts are environment-locked to staging and must never reach production."
+          if [ "${{ inputs.ref }}" != "dev" ]; then
+            echo "::warning::Building a non-dev ref — allowed for testing, but verify intent."
+          fi
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Write frontend staging env files
+        run: |
+          echo "VITE_API_URL=https://staging-api.kafitour.com" > apps/web/.env.production
+          echo "VITE_API_URL=https://staging-api.kafitour.com" > apps/admin/.env.production
+
+      - name: Build all deployable apps
+        run: npx nx run-many -t build
+
+      # -----------------------------------------------------------
+      # Package web (react-router SSR) — mirrors deploy.yml packaging,
+      # but always bundles node_modules for a complete artifact.
+      # -----------------------------------------------------------
+      - name: Package web
+        run: |
+          npm pack ./packages/ui
+          mkdir -p deploy/web
+          UI_PACKAGE=$(ls kafi-ui-*.tgz)
+          cp apps/web/package.json deploy/web/
+          cp "$UI_PACKAGE" deploy/web/
+          node deployment/prepare-package-json.mjs deploy/web/package.json "$UI_PACKAGE"
+          cp deployment/react-router/server.js deploy/web/
+          cp deployment/react-router/start.cjs deploy/web/
+          cp -R apps/web/build deploy/web/
+          cp -R apps/web/public deploy/web/
+          mkdir deploy/web/tmp
+          mkdir -p deploy-artifacts
+          (cd deploy/web && npm install --omit=dev --no-audit --no-fund)
+          test -d deploy/web/node_modules/@kafi/ui
+          tar -czf deploy-artifacts/web.tar.gz -C deploy web
+          test -f deploy/web/build/server/index.js
+
+      # Admin is a static SPA (ssr:false) — build/client plus .htaccess
+      # fallback; no node_modules, no restart needed.
+      - name: Package admin
+        run: |
+          mkdir -p deploy/admin deploy-artifacts
+          cp -R apps/admin/build/client/. deploy/admin/
+          cp deployment/spa/.htaccess deploy/admin/
+          test -f deploy/admin/index.html
+          tar -czf deploy-artifacts/admin.tar.gz -C deploy admin
+
+      - name: Package api
+        run: |
+          npm pack ./database
+          mkdir -p deploy/api deploy-artifacts
+          cp apps/api/package.json deploy/api/
+          DATABASE_PACKAGE=$(ls kafi-database-*.tgz)
+          cp "$DATABASE_PACKAGE" deploy/api/
+          cp deployment/api/start.cjs deploy/api/
+          cp -R apps/api/dist deploy/api/
+          node deployment/prepare-package-json.mjs deploy/api/package.json "$DATABASE_PACKAGE" database
+          mkdir deploy/api/tmp
+          (cd deploy/api && npm install --omit=dev --no-audit --no-fund)
+          test -d deploy/api/node_modules/@kafi/database
+          test -d deploy/api/node_modules/@nestjs/core
+          tar -czf deploy-artifacts/api.tar.gz -C deploy api
+          test -f deploy/api/dist/main.js
+
+      - name: Scan artifacts for accidentally included secrets
+        run: |
+          set -e
+          mkdir -p /tmp/scan && cd /tmp/scan
+          for pkg in web admin api; do
+            tar -tzf "$GITHUB_WORKSPACE/deploy-artifacts/$pkg.tar.gz" | \
+              grep -Ei '(^|/)\.env($|\.)|id_rsa|\.pem$|\.key$|secrets?\.(json|ya?ml)$' \
+              | grep -vE '\.env\.production\.example|\.env\.example' \
+              && { echo "::error::Potential secret file found in $pkg.tar.gz"; exit 1; } \
+              || echo "$pkg.tar.gz clean"
+          done
+
+      - name: Generate deployment manifest
+        run: |
+          cd deploy-artifacts
+          checksum() { sha256sum "$1" | cut -d' ' -f1; }
+          bytes() { stat -c%s "$1"; }
+          cat > manifest.json <<EOF
+          {
+            "formatVersion": 1,
+            "environment": "staging",
+            "repository": "${{ github.repository }}",
+            "sha": "${{ github.sha }}",
+            "ref": "${{ inputs.ref }}",
+            "runId": ${{ github.run_id }},
+            "runAttempt": ${{ github.run_attempt }},
+            "builtAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "packages": {
+              "web":   { "file": "web.tar.gz",   "sha256": "$(checksum web.tar.gz)",   "bytes": $(bytes web.tar.gz) },
+              "admin": { "file": "admin.tar.gz", "sha256": "$(checksum admin.tar.gz)", "bytes": $(bytes admin.tar.gz) },
+              "api":   { "file": "api.tar.gz",   "sha256": "$(checksum api.tar.gz)",   "bytes": $(bytes api.tar.gz) }
+            }
+          }
+          EOF
+          cat manifest.json
+
+      - name: Publish staging deployment artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kafi-staging-deploy
+          path: deploy-artifacts/
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Summary
+        run: |
+          echo "## Staging artifacts ready" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Run ID: \`${{ github.run_id }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- SHA: \`${{ github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Artifact: \`kafi-staging-deploy\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo 'Deploy on cPanel with:' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "~/kafi-deploy/pull-deploy.sh --run-id ${{ github.run_id }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
