@@ -1,0 +1,43 @@
+name: Prepare Production Artifacts
+
+# Pull-based deployment, production caller. All build/package logic lives in
+# prepare-artifacts-reusable.yml. Production artifacts are environment-locked:
+# built only from main, published as kafi-production-deploy, deployable only
+# to the production directories by deployment/pull-deploy.sh --env production.
+#
+# This workflow only BUILDS AND PUBLISHES artifacts. Nothing here deploys:
+# production deployment is always a manual, operator-initiated action on the
+# server (pull-deploy.sh --env production --run-id N). Do not add deployment
+# steps, cron schedules or automatic triggers beyond artifact preparation.
+#
+# NOTE: this file becomes dispatchable in the Actions UI once it exists on
+# the default branch (main). The push trigger on main keeps a fresh artifact
+# available for every production commit; it does not deploy anything.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch/ref to build (must be main)
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-production-artifacts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/prepare-artifacts-reusable.yml
+    with:
+      environment: production
+      ref: ${{ inputs.ref || github.ref_name }}
+      required_branch: main
+      api_url: https://api.kafitour.com
+      enable_analytics: true
+      artifact_name: kafi-production-deploy

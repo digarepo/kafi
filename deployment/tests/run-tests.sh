@@ -38,17 +38,18 @@ check_not() {
 # Sandbox factory: fresh home + fake curl + fixture
 # ---------------------------------------------------------------------------
 setup_sandbox() {
-  # setup_sandbox <name> <variant>
-  local name="$1" variant="${2:-ok}"
+  # setup_sandbox <name> <variant> [fixture-env] [fixture-ref]
+  local name="$1" variant="${2:-ok}" fenv="${3:-staging}" fref="${4:-}"
   local box="$TESTROOT/$name"
   mkdir -p "$box/home" "$box/bin" "$box/fixtures"
   cp "$HERE/fake-curl.sh" "$box/bin/curl"
   chmod +x "$box/bin/curl"
-  bash "$HERE/make-fixture.sh" "$box/fixtures" "$variant" >/dev/null
+  bash "$HERE/make-fixture.sh" "$box/fixtures" "$variant" "$fenv" "$fref" >/dev/null
 
-  # pre-seed live app dirs with existing content, incl. a protected .env
+  # pre-seed live app dirs (both environments) with existing content,
+  # incl. a protected .env
   local home="$box/home"
-  for d in staging.kafitour.com staging-admin.kafitour.com staging-api.kafitour.com; do
+  for d in staging.kafitour.com staging-admin.kafitour.com staging-api.kafitour.com            kafitour.com admin.kafitour.com api.kafitour.com; do
     mkdir -p "$home/$d"
     echo "OLD VERSION" > "$home/$d/OLD_MARKER.txt"
     echo "SECRET=keepme" > "$home/$d/.env"
@@ -94,10 +95,10 @@ check "existing .env preserved (api)" grep -q "keepme" "$box/home/staging-api.ka
 check "old markers still present (additive extract)" test -f "$box/home/staging.kafitour.com/OLD_MARKER.txt" || t1fail=1
 check "last-sha-staging recorded" grep -q "abcdef12" "$box/home/deploy-state/last-sha-staging" || t1fail=1
 check "pull deploy state file written" test -f "$box/home/deploy-state/last-pull-deploy-staging" || t1fail=1
-check "backup created with .env" ls "$box/home"/deploy-backups/*/staging.kafitour.com/.env || t1fail=1
-check "lock released" test ! -d "$box/home/deploy-state/pull-deploy.lock.d" || t1fail=1
-check "log file written" ls "$box/home"/deploy-logs/pull-deploy-*.log || t1fail=1
-check "temp workdir cleaned" bash -c "ls -d '$box/home'/deploy-state/pull-deploy-work.* 2>/dev/null; test \$? -ne 0" || true
+check "backup created with .env (env-isolated path)" ls "$box/home"/deploy-backups/staging/*/staging.kafitour.com/.env || t1fail=1
+check "lock released" test ! -d "$box/home/deploy-state/pull-deploy-staging.lock.d" || t1fail=1
+check "env-tagged log file written" ls "$box/home"/deploy-logs/pull-deploy-staging-*.log || t1fail=1
+check "temp workdir cleaned" bash -c "ls -d '$box/home'/deploy-state/pull-deploy-staging-work.* 2>/dev/null; test \$? -ne 0" || true
 [ $t1fail -eq 0 ] && end_test_pass || end_test_fail "happy path"
 
 # ===========================================================================
@@ -158,7 +159,7 @@ check "error mentions missing files" bash -c "echo '$out' | grep -qi 'missing'" 
 # ===========================================================================
 start_test "lock prevents concurrent deployment"
 box="$(setup_sandbox t7)"
-mkdir -p "$box/home/deploy-state/pull-deploy.lock.d"
+mkdir -p "$box/home/deploy-state/pull-deploy-staging.lock.d"
 out="$(run_deploy "$box" --run-id 424242 2>&1)"
 rc=$?
 t7fail=0
@@ -198,21 +199,31 @@ t9fail=0
 check "exits non-zero" test $rc -ne 0 || t9fail=1
 check "rollback mentioned" bash -c "echo '$out' | grep -qi 'rolled back\|restoring backup'" || t9fail=1
 check "no sha state recorded" test ! -f "$box/home/deploy-state/last-sha-staging" || t9fail=1
-check "backup dir was created" ls -d "$box/home"/deploy-backups/* || t9fail=1
+check "backup dir was created" ls -d "$box/home"/deploy-backups/staging/* || t9fail=1
 [ $t9fail -eq 0 ] && end_test_pass || end_test_fail "health rollback"
 
 # ===========================================================================
-start_test "manual --rollback restores backup"
+start_test "manual --rollback restores backup with full fidelity"
 box="$(setup_sandbox t10)"
+# first deploy populates the live dirs; the SECOND deploy's backup therefore
+# captures a complete application state to roll back to.
 run_deploy "$box" --run-id 424242 >/dev/null 2>&1
-# mutate live dirs after successful deploy
+run_deploy "$box" --run-id 424242 >/dev/null 2>&1
+# mutate live state: corrupt an existing file AND introduce a file that only
+# exists because of the deployment — rollback must handle both directions.
 echo "BROKEN" > "$box/home/staging-api.kafitour.com/dist/main.js"
+echo "introduced by failed deploy" > "$box/home/staging-api.kafitour.com/INTRODUCED_FILE.js"
+mkdir -p "$box/home/staging-api.kafitour.com/dist/newdir"
+echo "introduced nested" > "$box/home/staging-api.kafitour.com/dist/newdir/newfile.js"
 rbout="$(run_deploy "$box" --rollback 2>&1)"
 rc=$?
 [ $rc -ne 0 ] && echo "rollback output: $rbout" | tail -3
 t10fail=0
 check "exits zero" test $rc -eq 0 || t10fail=1
-check "api file restored from backup" grep -q "OLD\|nest\|BROKEN" "$box/home/staging-api.kafitour.com/dist/main.js" || t10fail=1
+check "corrupted file restored to backup content" grep -q "nest bundle" "$box/home/staging-api.kafitour.com/dist/main.js" || t10fail=1
+check "file introduced after backup is removed" test ! -e "$box/home/staging-api.kafitour.com/INTRODUCED_FILE.js" || t10fail=1
+check "nested introduced files are removed" test ! -e "$box/home/staging-api.kafitour.com/dist/newdir/newfile.js" || t10fail=1
+check ".env preserved through rollback" grep -q "keepme" "$box/home/staging-api.kafitour.com/.env" || t10fail=1
 [ $t10fail -eq 0 ] && end_test_pass || end_test_fail "manual rollback"
 
 # ===========================================================================
@@ -293,7 +304,7 @@ for i in 1 2 3; do
   run_deploy "$box" --run-id 424242 >/dev/null 2>&1
   sleep 1.1
 done
-count="$(ls -1d "$box/home"/deploy-backups/* 2>/dev/null | wc -l | tr -d ' ')"
+count="$(ls -1d "$box/home"/deploy-backups/staging/* 2>/dev/null | wc -l | tr -d ' ')"
 t12fail=0
 check "exactly 2 backup generations kept" test "$count" -le 2 || t12fail=1
 [ $t12fail -eq 0 ] && end_test_pass || end_test_fail "rotation"
@@ -360,6 +371,141 @@ norm="$TESTROOT/t20norm"
 printf './web/package.json\nweb/build/server/index.js\n' | sed 's|^\./||' > "$norm"
 check "./-prefixed entry matches after normalization" grep -Fxq -- 'web/package.json' "$norm"
 [ $t20fail -eq 0 ] && end_test_pass || end_test_fail "validation exactness"
+
+# ===========================================================================
+start_test "production: happy path deploys to production dirs only"
+box="$(setup_sandbox t21 ok production)"
+out="$(run_deploy "$box" --env production --run-id 424242 2>&1)"
+rc=$?
+t21fail=0
+check "exits zero" test $rc -eq 0 || t21fail=1
+check "web deployed to kafitour.com" test -f "$box/home/kafitour.com/build/server/index.js" || t21fail=1
+check "admin deployed to admin.kafitour.com" test -f "$box/home/admin.kafitour.com/index.html" || t21fail=1
+check "api deployed to api.kafitour.com" test -f "$box/home/api.kafitour.com/dist/main.js" || t21fail=1
+check "staging web untouched" test ! -f "$box/home/staging.kafitour.com/build/server/index.js" || t21fail=1
+check "staging api untouched" test ! -f "$box/home/staging-api.kafitour.com/dist/main.js" || t21fail=1
+check "production state recorded" test -f "$box/home/deploy-state/last-pull-deploy-production" || t21fail=1
+check "state file tagged with environment" grep -q "environment=production" "$box/home/deploy-state/last-pull-deploy-production" || t21fail=1
+check "no staging state written" test ! -f "$box/home/deploy-state/last-pull-deploy-staging" || t21fail=1
+check "backup under production tree" ls "$box/home"/deploy-backups/production/*/kafitour.com/.env || t21fail=1
+check "production env-tagged log written" ls "$box/home"/deploy-logs/pull-deploy-production-*.log || t21fail=1
+[ $t21fail -eq 0 ] && end_test_pass || end_test_fail "production happy path"
+
+# ===========================================================================
+start_test "backward compatibility: no --env deploys staging as before"
+# The exact commands documented for the working staging deployment
+# (pull-deploy.sh --run-id N / --sha SHA / --rollback) must behave
+# identically without any --env flag.
+box="$(setup_sandbox t22)"
+out="$(run_deploy "$box" --run-id 424242 2>&1)"
+rc=$?
+t22fail=0
+check "exits zero" test $rc -eq 0 || t22fail=1
+check "staging web deployed" test -f "$box/home/staging.kafitour.com/build/server/index.js" || t22fail=1
+check "production web untouched" test ! -f "$box/home/kafitour.com/build/server/index.js" || t22fail=1
+check "staging state written" test -f "$box/home/deploy-state/last-pull-deploy-staging" || t22fail=1
+[ $t22fail -eq 0 ] && end_test_pass || end_test_fail "backward compat"
+
+# ===========================================================================
+start_test "isolation: staging artifact cannot deploy in production mode"
+# Staging fixture (head_branch=dev). Production mode must reject it — the
+# run branch check fires first (dev != main), with artifact-name and
+# manifest-environment isolation behind it as further layers.
+box="$(setup_sandbox t23 ok staging)"
+out="$(run_deploy "$box" --env production --run-id 424242 2>&1)"
+rc=$?
+t23fail=0
+check "exits non-zero" test $rc -ne 0 || t23fail=1
+check "error mentions branch or environment" bash -c "echo '$out' | grep -qiE 'branch|environment'" || t23fail=1
+check "nothing deployed to production" test ! -f "$box/home/kafitour.com/build/server/index.js" || t23fail=1
+check "no production state recorded" test ! -f "$box/home/deploy-state/last-pull-deploy-production" || t23fail=1
+[ $t23fail -eq 0 ] && end_test_pass || end_test_fail "staging artifact rejected in production mode"
+
+# ===========================================================================
+start_test "isolation: production artifact cannot deploy in staging mode"
+# Production fixture (head_branch=main). Staging mode requires dev.
+box="$(setup_sandbox t24 ok production)"
+out="$(run_deploy "$box" --run-id 424242 2>&1)"
+rc=$?
+t24fail=0
+check "exits non-zero" test $rc -ne 0 || t24fail=1
+check "error mentions branch" bash -c "echo '$out' | grep -qi branch" || t24fail=1
+check "nothing deployed to staging" test ! -f "$box/home/staging.kafitour.com/build/server/index.js" || t24fail=1
+[ $t24fail -eq 0 ] && end_test_pass || end_test_fail "production artifact rejected in staging mode"
+
+# ===========================================================================
+start_test "isolation: artifact-name layer rejects cross-env artifact lookup"
+# Construct the narrow case in which the branch check passes but the
+# artifact name does not match the environment: a staging artifact built
+# from main (hypothetically). Production mode looks for
+# kafi-production-deploy, which is absent — the artifact cannot even be
+# located, independent of branch and manifest checks.
+box="$(setup_sandbox t25 ok staging main)"
+out="$(run_deploy "$box" --env production --run-id 424242 2>&1)"
+rc=$?
+t25fail=0
+check "exits non-zero" test $rc -ne 0 || t25fail=1
+check "error is artifact-not-found" bash -c "echo '$out' | grep -qi 'not found'" || t25fail=1
+check "nothing deployed" test ! -f "$box/home/kafitour.com/build/server/index.js" || t25fail=1
+[ $t25fail -eq 0 ] && end_test_pass || end_test_fail "artifact name isolation"
+
+# ===========================================================================
+start_test "branch validation: production artifact from non-main ref rejected"
+# A production-named artifact whose run built the dev branch must never
+# deploy, even though environment and artifact name match.
+box="$(setup_sandbox t26 ok production dev)"
+out="$(run_deploy "$box" --env production --run-id 424242 2>&1)"
+rc=$?
+t26fail=0
+check "exits non-zero" test $rc -ne 0 || t26fail=1
+check "error mentions main branch requirement" bash -c "echo '$out' | grep -qi main" || t26fail=1
+check "nothing deployed" test ! -f "$box/home/kafitour.com/build/server/index.js" || t26fail=1
+[ $t26fail -eq 0 ] && end_test_pass || end_test_fail "non-main production rejection"
+
+# ===========================================================================
+start_test "isolation: both environments coexist in one home"
+# Deploy staging and production into the same home; state, backups and logs
+# must stay separate, and each deploy must leave the other env untouched.
+box="$(setup_sandbox t27)"
+run_deploy "$box" --run-id 424242 >/dev/null 2>&1
+# rebuild fixtures as production in the same sandbox
+bash "$HERE/make-fixture.sh" "$box/fixtures" ok production >/dev/null
+run_deploy "$box" --env production --run-id 424242 >/dev/null 2>&1
+t27fail=0
+check "both state files exist" bash -c "test -f '$box/home/deploy-state/last-pull-deploy-staging' && test -f '$box/home/deploy-state/last-pull-deploy-production'" || t27fail=1
+check "separate backup trees" bash -c "ls -d '$box/home'/deploy-backups/staging/* >/dev/null 2>&1 && ls -d '$box/home'/deploy-backups/production/* >/dev/null 2>&1" || t27fail=1
+check "staging backup holds staging dirs" ls "$box/home"/deploy-backups/staging/*/staging.kafitour.com 2>/dev/null || t27fail=1
+check "production backup holds production dirs" ls "$box/home"/deploy-backups/production/*/kafitour.com 2>/dev/null || t27fail=1
+check "staging deploy intact after production deploy" test -f "$box/home/staging-api.kafitour.com/dist/main.js" || t27fail=1
+check "production deploy intact" test -f "$box/home/api.kafitour.com/dist/main.js" || t27fail=1
+check "env-tagged logs for both" bash -c "ls '$box/home'/deploy-logs/pull-deploy-staging-*.log >/dev/null 2>&1 && ls '$box/home'/deploy-logs/pull-deploy-production-*.log >/dev/null 2>&1" || t27fail=1
+[ $t27fail -eq 0 ] && end_test_pass || end_test_fail "environment coexistence"
+
+# ===========================================================================
+start_test "production rollback restores production dirs only"
+box="$(setup_sandbox t28 ok production)"
+run_deploy "$box" --env production --run-id 424242 >/dev/null 2>&1
+run_deploy "$box" --env production --run-id 424242 >/dev/null 2>&1
+echo "BROKEN" > "$box/home/api.kafitour.com/dist/main.js"
+echo "introduced" > "$box/home/api.kafitour.com/INTRODUCED.js"
+rbout="$(run_deploy "$box" --env production --rollback 2>&1)"
+rc=$?
+t28fail=0
+check "exits zero" test $rc -eq 0 || t28fail=1
+check "production api file restored" grep -q "nest bundle" "$box/home/api.kafitour.com/dist/main.js" || t28fail=1
+check "introduced file removed" test ! -e "$box/home/api.kafitour.com/INTRODUCED.js" || t28fail=1
+check "staging dirs never touched" test ! -f "$box/home/staging-api.kafitour.com/dist/main.js" || t28fail=1
+[ $t28fail -eq 0 ] && end_test_pass || end_test_fail "production rollback"
+
+# ===========================================================================
+start_test "invalid --env value is rejected"
+box="$(setup_sandbox t29)"
+out="$(run_deploy "$box" --env qa --run-id 424242 2>&1)"
+rc=$?
+t29fail=0
+check "exits non-zero" test $rc -ne 0 || t29fail=1
+check "error mentions valid environments" bash -c "echo '$out' | grep -qiE 'staging.*production|invalid environment'" || t29fail=1
+[ $t29fail -eq 0 ] && end_test_pass || end_test_fail "invalid env rejection"
 
 # ===========================================================================
 echo

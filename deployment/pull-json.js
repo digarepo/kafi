@@ -89,6 +89,7 @@ switch (command) {
     console.log(`environment=${safe(data.environment)}`);
     console.log(`repository=${safe(data.repository)}`);
     console.log(`sha=${safe(data.sha)}`);
+    console.log(`ref=${safe(data.ref)}`);
     console.log(`builtAt=${safe(data.builtAt)}`);
     const pkgs = data.packages && typeof data.packages === 'object' ? data.packages : {};
     for (const name of ['web', 'admin', 'api']) {

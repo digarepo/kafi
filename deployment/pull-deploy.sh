@@ -1,39 +1,89 @@
 #!/usr/bin/env bash
-# pull-deploy.sh — pull-based staging deployment for shared cPanel hosting.
+# pull-deploy.sh — pull-based deployment for shared cPanel hosting.
 #
-# Downloads a verified staging deployment artifact from GitHub Actions over
-# outbound HTTPS (no inbound SSH needed), validates it, backs up the current
-# apps, deploys, restarts Passenger, runs health checks, and rolls back on
-# failure.
+# Downloads a verified deployment artifact from GitHub Actions over outbound
+# HTTPS (no inbound SSH needed), validates it, backs up the current apps,
+# deploys, restarts Passenger, runs health checks, and rolls back on failure.
+#
+# Environments are strictly isolated: separate artifact names, application
+# directories, state files, backups, logs and locks. Staging artifacts come
+# only from dev builds, production artifacts only from main builds, and the
+# two can never cross-deploy. Production requires explicit --env production;
+# omitting --env always means staging (backward compatible).
 #
 # Requires only: bash, curl, tar, gzip, unzip, sha256sum, flock, awk, sed,
-# grep and the cPanel account's Node.js (v24+, used for JSON parsing).
+# grep, find and the cPanel account's Node.js (v24+, used for JSON parsing).
 # No jq, no GitHub CLI, no root, no docker.
 #
 # Configuration (all optional overrides, mainly for testing):
 #   KAFI_REPO           owner/repo                    (default: digarepo/kafi)
 #   KAFI_API_BASE       GitHub API base               (default: https://api.github.com)
 #   KAFI_HOME           base home directory           (default: $HOME)
-#   KAFI_WEB_DIR        web app dir under KAFI_HOME   (default: staging.kafitour.com)
-#   KAFI_ADMIN_DIR      admin app dir                 (default: staging-admin.kafitour.com)
-#   KAFI_API_DIR        api app dir                   (default: staging-api.kafitour.com)
-#   KAFI_WEB_URL        health check URL              (default: https://staging.kafitour.com/)
-#   KAFI_ADMIN_URL      health check URL              (default: https://staging-admin.kafitour.com/)
-#   KAFI_API_HEALTH_URL health check URL              (default: https://staging-api.kafitour.com/api/health)
+#   KAFI_WEB_DIR        web app dir under KAFI_HOME   (default: per environment)
+#   KAFI_ADMIN_DIR      admin app dir                 (default: per environment)
+#   KAFI_API_DIR        api app dir                   (default: per environment)
+#   KAFI_WEB_URL        health check URL              (default: per environment)
+#   KAFI_ADMIN_URL      health check URL              (default: per environment)
+#   KAFI_API_HEALTH_URL health check URL              (default: per environment)
 #   GITHUB_TOKEN        read-only token (or use the token file below)
 #   KAFI_TOKEN_FILE     token file path               (default: $KAFI_HOME/.config/kafi-deploy/token)
 
 set -euo pipefail
 
 # --------------------------------------------------------------------------
+# Environment selection — must happen before configuration, because nearly
+# everything (dirs, urls, artifact names, state) is derived from it.
+# --------------------------------------------------------------------------
+ENV_NAME="${KAFI_ENV:-staging}"
+# Pre-scan arguments for an explicit --env (full parsing happens later).
+_prev=""
+for _arg in "$@"; do
+  if [ "$_prev" = "--env" ]; then ENV_NAME="$_arg"; fi
+  _prev="$_arg"
+done
+unset _prev _arg
+case "$ENV_NAME" in
+  staging|production) ;;
+  *)
+    echo "pull-deploy: invalid environment '$ENV_NAME' — must be 'staging' or 'production'" >&2
+    exit 2 ;;
+esac
+
+# --------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------
 REPO="${KAFI_REPO:-digarepo/kafi}"
 API_BASE="${KAFI_API_BASE:-https://api.github.com}"
-WORKFLOW_FILE="prepare-staging-artifacts.yml"
-ARTIFACT_NAME="kafi-staging-deploy"
 EXPECTED_FORMAT_VERSION=1
-EXPECTED_ENVIRONMENT="staging"
+
+# Per-environment authoritative configuration. Mirrors the SSH-based
+# deploy-staging.yml / deploy-production.yml caller inputs exactly.
+case "$ENV_NAME" in
+  staging)
+    WORKFLOW_FILE="prepare-staging-artifacts.yml"
+    ARTIFACT_NAME="kafi-staging-deploy"
+    EXPECTED_ENVIRONMENT="staging"
+    REQUIRED_BRANCH="dev"
+    DEF_WEB_DIR="staging.kafitour.com"
+    DEF_ADMIN_DIR="staging-admin.kafitour.com"
+    DEF_API_DIR="staging-api.kafitour.com"
+    DEF_WEB_URL="https://staging.kafitour.com/"
+    DEF_ADMIN_URL="https://staging-admin.kafitour.com/"
+    DEF_API_HEALTH_URL="https://staging-api.kafitour.com/api/health"
+    ;;
+  production)
+    WORKFLOW_FILE="prepare-production-artifacts.yml"
+    ARTIFACT_NAME="kafi-production-deploy"
+    EXPECTED_ENVIRONMENT="production"
+    REQUIRED_BRANCH="main"
+    DEF_WEB_DIR="kafitour.com"
+    DEF_ADMIN_DIR="admin.kafitour.com"
+    DEF_API_DIR="api.kafitour.com"
+    DEF_WEB_URL="https://kafitour.com/"
+    DEF_ADMIN_URL="https://admin.kafitour.com/"
+    DEF_API_HEALTH_URL="https://api.kafitour.com/api/health"
+    ;;
+esac
 
 HOME_BASE="${KAFI_HOME:-${HOME:-}}"
 
@@ -55,20 +105,22 @@ case "$HOME_BASE" in
     fi ;;
 esac
 
-WEB_DIR_NAME="${KAFI_WEB_DIR:-staging.kafitour.com}"
-ADMIN_DIR_NAME="${KAFI_ADMIN_DIR:-staging-admin.kafitour.com}"
-API_DIR_NAME="${KAFI_API_DIR:-staging-api.kafitour.com}"
-WEB_URL="${KAFI_WEB_URL:-https://staging.kafitour.com/}"
-ADMIN_URL="${KAFI_ADMIN_URL:-https://staging-admin.kafitour.com/}"
-API_HEALTH_URL="${KAFI_API_HEALTH_URL:-https://staging-api.kafitour.com/api/health}"
+WEB_DIR_NAME="${KAFI_WEB_DIR:-$DEF_WEB_DIR}"
+ADMIN_DIR_NAME="${KAFI_ADMIN_DIR:-$DEF_ADMIN_DIR}"
+API_DIR_NAME="${KAFI_API_DIR:-$DEF_API_DIR}"
+WEB_URL="${KAFI_WEB_URL:-$DEF_WEB_URL}"
+ADMIN_URL="${KAFI_ADMIN_URL:-$DEF_ADMIN_URL}"
+API_HEALTH_URL="${KAFI_API_HEALTH_URL:-$DEF_API_HEALTH_URL}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 JSON_HELPER="${KAFI_JSON_HELPER:-$SCRIPT_DIR/pull-json.js}"
 
 STATE_DIR="$HOME_BASE/deploy-state"
 LOG_DIR="$HOME_BASE/deploy-logs"
-BACKUP_DIR="$HOME_BASE/deploy-backups"
-LOCK_FILE="$STATE_DIR/pull-deploy.lock"
+# Backups are isolated per environment: a staging rollback must never be
+# able to pick up a production backup or vice versa.
+BACKUP_DIR="$HOME_BASE/deploy-backups/$ENV_NAME"
+LOCK_FILE="$STATE_DIR/pull-deploy-$ENV_NAME.lock"
 BACKUP_GENERATIONS=2
 
 # --------------------------------------------------------------------------
@@ -90,22 +142,35 @@ die() {
 # Usage
 # --------------------------------------------------------------------------
 usage() {
-  cat <<'USAGE'
-Usage: pull-deploy.sh (--run-id N | --sha SHA) [--dry-run]
-       pull-deploy.sh --rollback [BACKUP_TIMESTAMP]
+  cat <<USAGE
+Usage: pull-deploy.sh [--env ENV] (--run-id N | --sha SHA) [--dry-run]
+       pull-deploy.sh [--env ENV] --rollback [BACKUP_TIMESTAMP]
        pull-deploy.sh --help
 
 Options:
-  --run-id N     Deploy the artifact from a specific successful
-                 'Prepare Staging Artifacts' workflow run.
-  --sha SHA      Find the most recent successful staging build for this
-                 commit SHA and deploy it.
-  --rollback     Restore the most recent backup (or the one named by
-                 BACKUP_TIMESTAMP, e.g. 20261226-101500) into the app
-                 directories and restart the apps. Does not download anything.
+  --env ENV      Target environment: staging (default) or production.
+                 Production must be selected explicitly. Environments are
+                 fully isolated: artifacts, app directories, state, backups,
+                 logs and locks never mix.
+  --run-id N     Deploy the artifact from a specific successful workflow run
+                 ('Prepare Staging Artifacts' / 'Prepare Production Artifacts',
+                 depending on the environment).
+  --sha SHA      Find the most recent successful build for this commit SHA
+                 and deploy it. Staging builds come from dev, production
+                 builds from main — anything else is rejected.
+  --rollback     Restore the most recent backup OF THIS ENVIRONMENT (or the
+                 one named by BACKUP_TIMESTAMP, e.g. 20261226-101500) into
+                 the app directories and restart the apps. Does not download
+                 anything.
   --dry-run      Download and fully validate the artifact but do not modify
                  any application directory.
   --help         Show this help.
+
+Examples:
+  pull-deploy.sh --run-id 52513134456                     # staging (default)
+  pull-deploy.sh --env production --run-id 52777777777    # production
+  pull-deploy.sh --env production --run-id 52777777777 --dry-run
+  pull-deploy.sh --env production --rollback              # undo last production deploy
 USAGE
 }
 
@@ -117,8 +182,14 @@ SHA=""
 DRY_RUN=false
 ROLLBACK=false
 ROLLBACK_TS=""
+EXPLICIT_ENV=false
 while [ $# -gt 0 ]; do
   case "$1" in
+    --env) _ev="${2:?--env requires a value}"
+      case "$_ev" in staging|production) ;; *)
+        echo "pull-deploy: invalid environment '$_ev' — must be 'staging' or 'production'" >&2; exit 2 ;; esac
+      [ "$_ev" = "$ENV_NAME" ] || die "--env $_ev conflicts with KAFI_ENV=$ENV_NAME"
+      EXPLICIT_ENV=true; shift 2 ;;
     --run-id) RUN_ID="${2:?--run-id requires a value}"; shift 2 ;;
     --sha) SHA="${2:?--sha requires a value}"; shift 2 ;;
     --dry-run) DRY_RUN=true; shift ;;
@@ -128,6 +199,13 @@ while [ $# -gt 0 ]; do
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+# Production must be an explicit, deliberate choice — never a default, an
+# environment variable alone, or a forgotten flag. KAFI_ENV exists only for
+# the test harness; real production use must pass --env production.
+if [ "$ENV_NAME" = "production" ] && ! $EXPLICIT_ENV && [ -z "${KAFI_ENV:-}" ]; then
+  die "Production deployment requires explicit '--env production'"
+fi
 
 if $ROLLBACK; then
   [ -z "$RUN_ID" ] && [ -z "$SHA" ] || die "--rollback cannot be combined with --run-id/--sha"
@@ -141,7 +219,7 @@ fi
 # --------------------------------------------------------------------------
 check_tools() {
   local missing=""
-  for tool in curl tar gzip unzip awk sed grep date mktemp; do
+  for tool in curl tar gzip unzip awk sed grep date mktemp find; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
   done
   if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
@@ -302,6 +380,7 @@ verify_extracted_layout() {
 # --------------------------------------------------------------------------
 MANIFEST_ENV=""
 MANIFEST_REPO=""
+MANIFEST_REF=""
 # Per-package fields use plain variables (bash 3 compatible).
 MF_web_file="" MF_admin_file="" MF_api_file=""
 MF_web_sha256="" MF_admin_sha256="" MF_api_sha256=""
@@ -322,6 +401,7 @@ parse_manifest() {
       environment) MANIFEST_ENV="$val" ;;
       repository) MANIFEST_REPO="$val" ;;
       sha) MANIFEST_SHA="$val" ;;
+      ref) MANIFEST_REF="$val" ;;
       web_file) MF_web_file="$val" ;;
       admin_file) MF_admin_file="$val" ;;
       api_file) MF_api_file="$val" ;;
@@ -358,7 +438,13 @@ validate_manifest() {
   [ "$MANIFEST_ENV" = "$EXPECTED_ENVIRONMENT" ] || die "Artifact environment is '$MANIFEST_ENV', not '$EXPECTED_ENVIRONMENT' — refusing to deploy (staging artifacts must never reach production)"
   [ -n "${MANIFEST_SHA:-}" ] || die "Manifest has no commit sha"
   [ "$MANIFEST_REPO" = "$REPO" ] || die "Manifest repository '$MANIFEST_REPO' does not match '$REPO'"
-  log "Manifest valid: env=$MANIFEST_ENV sha=${MANIFEST_SHA:0:8} format=v$MANIFEST_FORMAT"
+  # Branch provenance is part of environment isolation: staging artifacts may
+  # only be built from dev, production artifacts only from main. An artifact
+  # built from any other ref can never be deployed, even accidentally.
+  if [ "$MANIFEST_REF" != "$REQUIRED_BRANCH" ]; then
+    die "Artifact was built from ref '$MANIFEST_REF', but $ENV_NAME artifacts must originate from '$REQUIRED_BRANCH' — refusing to deploy"
+  fi
+  log "Manifest valid: env=$MANIFEST_ENV sha=${MANIFEST_SHA:0:8} ref=$MANIFEST_REF format=v$MANIFEST_FORMAT"
 }
 
 verify_checksums() {
@@ -465,14 +551,37 @@ rotate_backups() {
   done
 }
 
+# Restore fidelity: extraction everywhere in this script is additive, so a
+# plain backup-over-live restore would leave behind files INTRODUCED by the
+# failed deployment (new routes, new assets, new node_modules) — a rollback
+# that is not actually the previous state. Restore therefore first removes
+# everything in the target directory except the Passenger tmp/ dir (runtime
+# state, re-created anyway), then extracts the backup. The backup includes
+# .env and other runtime files captured seconds before the deploy, so the
+# restored state is exactly what was live before the deployment started.
 restore_backup() {
   local src="$1"
   [ -d "$src" ] || die "Backup $src not found"
   for dir in "$WEB_DIR_NAME" "$ADMIN_DIR_NAME" "$API_DIR_NAME"; do
     if [ -d "$src/$dir" ]; then
-      mkdir -p "$HOME_BASE/$dir"
-      (cd "$src/$dir" && tar -cf - .) | (cd "$HOME_BASE/$dir" && tar -xf -)
-      log "Restored $dir from backup"
+      local target="$HOME_BASE/$dir"
+      # Paranoia: never mass-delete a path that is not a plain subdirectory
+      # of the resolved home base.
+      case "$target" in
+        "$HOME_BASE"/*/) ;;
+        "$HOME_BASE"/*) ;;
+        *) die "Refusing to clean suspicious restore target '$target'" ;;
+      esac
+      [ "$target" != "$HOME_BASE" ] && [ "$target" != "$HOME_BASE/" ] && [ -n "$dir" ] \
+        || die "Refusing to clean suspicious restore target '$target'"
+      if [ -d "$target" ]; then
+        find "$target" -mindepth 1 -maxdepth 1 ! -name tmp -exec rm -rf {} +
+      fi
+      mkdir -p "$target"
+      (cd "$src/$dir" && tar -cf - .) | (cd "$target" && tar -xf -)
+      log "Restored $dir from backup (files introduced since backup removed)"
+    else
+      log "Note: no backup of $dir in $(basename "$src") — target left untouched"
     fi
   done
 }
@@ -580,8 +689,8 @@ trap cleanup EXIT
 main() {
   check_tools
   mkdir -p "$LOG_DIR"
-  LOG_FILE="$LOG_DIR/pull-deploy-$TS.log"
-  log "pull-deploy starting (repo=$REPO)"
+  LOG_FILE="$LOG_DIR/pull-deploy-$ENV_NAME-$TS.log"
+  log "pull-deploy starting (repo=$REPO env=$ENV_NAME)"
 
   acquire_lock
   log "Lock acquired"
@@ -592,13 +701,13 @@ main() {
   fi
 
   load_token
-  WORK_DIR="$(mktemp -d "$STATE_DIR/pull-deploy-work.XXXXXX")"
+  WORK_DIR="$(mktemp -d "$STATE_DIR/pull-deploy-$ENV_NAME-work.XXXXXX")"
   chmod 700 "$WORK_DIR"
   setup_curl_config
 
   # --- Resolve the workflow run ------------------------------------------
   if [ -z "$RUN_ID" ]; then
-    log "Looking up latest successful staging build for sha ${SHA:0:8}…"
+    log "Looking up latest successful $ENV_NAME build for sha ${SHA:0:8}…"
     api_curl -o "$WORK_DIR/runs.json" \
       "$API_BASE/repos/$REPO/actions/workflows/$WORKFLOW_FILE/runs?status=success&per_page=30" \
       || die "Failed to query workflow runs (check token and network)"
@@ -617,6 +726,11 @@ main() {
   head_branch="$(json_field "$WORK_DIR/run.json" head_branch)"
   [ "$conclusion" = "success" ] || die "Run $RUN_ID conclusion is '$conclusion', not success"
   [ -n "$head_sha" ] || die "Run $RUN_ID has no head_sha — unexpected API response"
+  # Branch provenance, verified server-side as well as in the workflow: the
+  # run that produced the artifact must have built the required branch.
+  if [ "$head_branch" != "$REQUIRED_BRANCH" ]; then
+    die "Run $RUN_ID built branch '$head_branch', but $ENV_NAME artifacts must come from '$REQUIRED_BRANCH' — refusing to deploy"
+  fi
   log "Run verified: sha=${head_sha:0:8} branch=$head_branch conclusion=$conclusion"
 
   # --- Locate the artifact -------------------------------------------------
@@ -684,13 +798,14 @@ main() {
   fi
 
   # --- Record state only after success --------------------------------------
-  echo "$head_sha" > "$STATE_DIR/last-sha-staging"
+  echo "$head_sha" > "$STATE_DIR/last-sha-$ENV_NAME"
   {
+    echo "environment=$ENV_NAME"
     echo "sha=$head_sha"
     echo "run_id=$RUN_ID"
     echo "deployed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "backup=$(basename "$BACKUP_PATH")"
-  } > "$STATE_DIR/last-pull-deploy-staging"
+  } > "$STATE_DIR/last-pull-deploy-$ENV_NAME"
   log "State recorded: sha=${head_sha:0:8}"
   log "Deployment complete — web, admin and api are live (sha=${head_sha:0:8}, backup=$(basename "$BACKUP_PATH"))"
 }
