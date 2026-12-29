@@ -19,7 +19,7 @@ cPanel (pull-deploy.sh)  ──────────────────�
 | Artifact workflow | `.github/workflows/prepare-staging-artifacts.yml` | Builds complete staging packages on GitHub runners, publishes them as the `kafi-staging-deploy` artifact with a signed-content manifest |
 | Deploy script | `deployment/pull-deploy.sh` | Server-side puller: download, verify, backup, deploy, health-check, rollback |
 | JSON helper | `deployment/pull-json.js` | Robust JSON parsing using the cPanel account's Node.js (no jq needed) |
-| Test suite | `deployment/tests/run-tests.sh` | 12 end-to-end tests with a fake curl and fixture artifacts |
+| Test suite | `deployment/tests/run-tests.sh` | 17 end-to-end tests with a fake curl and fixture artifacts |
 
 ## One-time server setup
 
@@ -205,6 +205,25 @@ The test suite runs anywhere with bash + node (no network, no GitHub):
 bash deployment/tests/run-tests.sh
 ```
 
-12 tests cover the happy path, sha resolution, environment rejection,
+17 tests cover the happy path, sha resolution, environment rejection,
 checksum corruption, path traversal, missing files, locking, dry-run,
-health-check rollback, manual rollback, missing token, and backup rotation.
+health-check rollback, manual rollback, missing token, backup rotation,
+plus regression tests for restricted shared-hosting environments:
+no process substitution or `/dev/fd` use anywhere in the script,
+immediate rejection of nested/traversal/manifest-less artifact zips,
+and verification that extraction layout is validated before manifest parsing.
+
+## Portability notes for restricted cPanel environments
+
+- The script deliberately avoids Bash **process substitution** (`<(...)`)
+  and any `/dev/fd` dependency: restricted shared hosts (CageFS/CloudLinux)
+  often lack `/dev/fd`, which breaks those constructs. Manifest parsing
+  instead writes Node output to a regular file inside the private work dir
+  and reads it back.
+- The artifact zip is validated *before* extraction (flat whitelist of
+  filenames, no nesting, no traversal) and the extracted layout is verified
+  *immediately after* extraction, so layout mismatches fail with accurate
+  errors instead of confusing downstream "file not found" cascades.
+- `HOME` is canonicalized to an absolute path at startup; the script fails
+  fast if no usable home directory can be determined (can happen in cron or
+  restricted shells).
