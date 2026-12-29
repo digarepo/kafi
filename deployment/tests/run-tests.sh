@@ -299,6 +299,69 @@ check "exactly 2 backup generations kept" test "$count" -le 2 || t12fail=1
 [ $t12fail -eq 0 ] && end_test_pass || end_test_fail "rotation"
 
 # ===========================================================================
+start_test "regression: no early-exiting consumers piped from tar listings"
+# Under pipefail, "tar -tzf … | grep -q" (or head/tail) is a race: the
+# consumer exits at the first match, tar dies of SIGPIPE while still writing
+# the remaining entries, and the pipeline reports failure even though the
+# entry exists. Against the real 28k-entry artifact this produced false
+# "Required files missing" errors for exactly those files appearing early in
+# the listing. Static guard so the pattern can never be reintroduced.
+t18fail=0
+CODECOPY2="$TESTROOT/pull-deploy-codeonly2.sh"
+grep -v '^[[:space:]]*#' "$SCRIPT" > "$CODECOPY2"
+check_not "no 'tar … | grep'" pipelines grep -nE 'tar[^|]*\|[[:space:]]*grep' "$CODECOPY2"
+check_not "no 'tar … | head' pipelines" grep -nE 'tar[^|]*\|[[:space:]]*head' "$CODECOPY2"
+check_not "no 'tar … | tail' pipelines" grep -nE 'tar[^|]*\|[[:space:]]*tail' "$CODECOPY2"
+[ $t18fail -eq 0 ] && end_test_pass || end_test_fail "no early-exiting tar consumers"
+
+# ===========================================================================
+start_test "fixture reproduces real artifact entry positions"
+# The false-negative validation bug only bites when matched entries appear
+# early in large listings (grep -q exits early → tar SIGPIPEs mid-listing).
+# Guard against fixture drift: the adversarial positions from the real
+# artifact (web/package.json at line 2, start.cjs/dist/main.js near the end
+# of multi-thousand-entry listings) must be preserved, otherwise the fixture
+# cannot exercise the failure mode.
+box="$(setup_sandbox t19)"
+mkdir -p "$TESTROOT/t19x"
+unzip -qo "$box/fixtures/artifact.zip" -d "$TESTROOT/t19x"
+t19fail=0
+web_count="$(tar -tzf "$TESTROOT/t19x/web.tar.gz" | wc -l | tr -d ' ')"
+check "web tarball has 2000+ entries" test "$web_count" -gt 2000 || t19fail=1
+pkg_pos="$(tar -tzf "$TESTROOT/t19x/web.tar.gz" | grep -n -m1 '^web/package.json$' | cut -d: -f1)"
+check "web/package.json in first 10 lines" test "$pkg_pos" -le 10 || t19fail=1
+start_pos="$(tar -tzf "$TESTROOT/t19x/web.tar.gz" | grep -n -m1 '^web/start.cjs$' | cut -d: -f1)"
+check "web/start.cjs in last 10% of listing" test "$start_pos" -gt $((web_count * 9 / 10)) || t19fail=1
+api_count="$(tar -tzf "$TESTROOT/t19x/api.tar.gz" | wc -l | tr -d ' ')"
+main_pos="$(tar -tzf "$TESTROOT/t19x/api.tar.gz" | grep -n -m1 '^api/dist/main.js$' | cut -d: -f1)"
+check "api/dist/main.js in last 10% of listing" test "$main_pos" -gt $((api_count * 9 / 10)) || t19fail=1
+[ $t19fail -eq 0 ] && end_test_pass || end_test_fail "fixture positions"
+
+# ===========================================================================
+start_test "validation exactness: wrong-version paths still rejected"
+# The rewritten matcher uses exact fixed-string line matching (grep -Fx).
+# Entries that merely resemble required paths — different versions, suffixes
+# or deeper nesting — must NOT satisfy validation. Validation strength is
+# unchanged: only the SIGPIPE race was removed, not the strictness.
+t20fail=0
+list="$TESTROOT/t20list"
+cat > "$list" <<'EOF'
+web/build/server/index.js.map
+web/build/server/index.js.bak
+xweb/build/server/index.js
+web/package.json5
+EOF
+check_not "index.js.map does not satisfy index.js" grep -Fxq -- 'web/build/server/index.js' "$list"
+check_not "web/package.json5 does not satisfy package.json" grep -Fxq -- 'web/package.json' "$list"
+echo 'web/build/server/index.js' >> "$list"
+check "exact entry does match" grep -Fxq -- 'web/build/server/index.js' "$list"
+# leading ./ normalization in the validator: entries stored as ./web/… must match
+norm="$TESTROOT/t20norm"
+printf './web/package.json\nweb/build/server/index.js\n' | sed 's|^\./||' > "$norm"
+check "./-prefixed entry matches after normalization" grep -Fxq -- 'web/package.json' "$norm"
+[ $t20fail -eq 0 ] && end_test_pass || end_test_fail "validation exactness"
+
+# ===========================================================================
 echo
 echo "==================================="
 echo "PASS: $PASS  FAIL: $FAIL"

@@ -66,12 +66,121 @@ build_tree() {
   echo '{"name":"@kafi/database"}' > "$root/api/node_modules/@kafi/database/package.json"
 }
 
+# Pack the tree into tarballs whose structure reproduces the real GitHub
+# artifact: thousands of entries, with the validated files at the same
+# adversarial positions seen in production builds (package.json near the
+# start of the listing, start.cjs / dist/main.js near the end). Tiny
+# fixtures cannot exercise the pipefail/SIGPIPE failure mode that listin-
+# position-dependent validation bugs produce against real 28k-entry archives.
 pack_tree() {
-  local root="$1" out="$2"
+  local root="$1" out="$2" variant="${3:-ok}"
   mkdir -p "$out"
-  (cd "$root" && tar -czf "$out/web.tar.gz" web)
-  (cd "$root" && tar -czf "$out/admin.tar.gz" admin)
-  (cd "$root" && tar -czf "$out/api.tar.gz" api)
+  python3 - "$root" "$out" "$variant" <<'PYEOF'
+import sys, tarfile, os, io
+
+tree, outdir, variant = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def disk_entries(root, top):
+    """arcname -> disk path for every file/dir under <root>/<top>."""
+    base = os.path.join(root, top)
+    entries = {}
+    for dirpath, dirnames, filenames in os.walk(base):
+        for name in dirnames + filenames:
+            full = os.path.join(dirpath, name)
+            arc = os.path.relpath(full, root)
+            entries[arc] = full
+    return entries
+
+def add_disk(tf, entries, arc):
+    tf.add(entries[arc], arcname=arc, recursive=False)
+
+def add_dir(tf, name):
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.DIRTYPE
+    info.mode = 0o755
+    tf.addfile(info)
+
+def add_fillers(tf, prefix, start, count):
+    for i in range(start, start + count):
+        data = ('{"name":"filler-pkg-%05d"}' % i).encode()
+        info = tarfile.TarInfo('%s/node_modules/filler-pkg-%05d/package.json' % (prefix, i))
+        info.size = len(data)
+        info.mode = 0o644
+        tf.addfile(info, io.BytesIO(data))
+
+def add_admin_fillers(tf, start, count):
+    for i in range(start, start + count):
+        data = b'/* filler asset %d */' % i
+        info = tarfile.TarInfo('admin/assets/filler-%05d.js' % i)
+        info.size = len(data)
+        info.mode = 0o644
+        tf.addfile(info, io.BytesIO(data))
+
+# --- web.tar.gz: package.json at position 2, build/server/index.js early,
+#     @kafi/ui mid-listing, start.cjs second-to-last (real artifact order) ---
+web = disk_entries(tree, 'web')
+with tarfile.open(os.path.join(outdir, 'web.tar.gz'), 'w:gz') as tf:
+    add_dir(tf, 'web')
+    add_disk(tf, web, 'web/package.json')
+    add_dir(tf, 'web/build')
+    add_dir(tf, 'web/build/server')
+    add_disk(tf, web, 'web/build/server/index.js')
+    add_dir(tf, 'web/build/client')
+    for arc in sorted(web):
+        if arc.startswith('web/build/client/'):
+            add_disk(tf, web, arc)
+    add_dir(tf, 'web/node_modules')
+    add_fillers(tf, 'web', 0, 1200)
+    add_dir(tf, 'web/node_modules/@kafi')
+    add_dir(tf, 'web/node_modules/@kafi/ui')
+    add_disk(tf, web, 'web/node_modules/@kafi/ui/package.json')
+    add_fillers(tf, 'web', 1200, 1200)
+    add_dir(tf, 'web/public')
+    add_dir(tf, 'web/tmp')
+    add_disk(tf, web, 'web/server.js')
+    add_disk(tf, web, 'web/NEW_MARKER.txt')
+    if variant == 'traversal':
+        data = b'evil'
+        info = tarfile.TarInfo('web/../../evil.txt')
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    add_disk(tf, web, 'web/start.cjs')
+    # one trailing entry so start.cjs is not the literal last line
+    add_fillers(tf, 'web', 2400, 1)
+
+# --- admin.tar.gz: index.html early, .htaccess near the end -----------------
+admin = disk_entries(tree, 'admin')
+with tarfile.open(os.path.join(outdir, 'admin.tar.gz'), 'w:gz') as tf:
+    add_dir(tf, 'admin')
+    add_disk(tf, admin, 'admin/index.html')
+    add_dir(tf, 'admin/assets')
+    add_admin_fillers(tf, 0, 140)
+    add_disk(tf, admin, 'admin/assets/app.js')
+    add_disk(tf, admin, 'admin/.htaccess')
+
+# --- api.tar.gz: deps mid-listing, start.cjs late, dist/main.js near end ----
+api = disk_entries(tree, 'api')
+with tarfile.open(os.path.join(outdir, 'api.tar.gz'), 'w:gz') as tf:
+    add_dir(tf, 'api')
+    add_disk(tf, api, 'api/package.json')
+    add_dir(tf, 'api/node_modules')
+    add_fillers(tf, 'api', 0, 1000)
+    if variant != 'missing-files':
+        add_dir(tf, 'api/dist')
+    add_dir(tf, 'api/node_modules/@nestjs')
+    add_dir(tf, 'api/node_modules/@nestjs/core')
+    add_disk(tf, api, 'api/node_modules/@nestjs/core/package.json')
+    add_fillers(tf, 'api', 1000, 500)
+    add_dir(tf, 'api/node_modules/@kafi')
+    add_dir(tf, 'api/node_modules/@kafi/database')
+    add_disk(tf, api, 'api/node_modules/@kafi/database/package.json')
+    add_fillers(tf, 'api', 1500, 400)
+    add_dir(tf, 'api/tmp')
+    add_disk(tf, api, 'api/start.cjs')
+    if variant != 'missing-files':
+        add_disk(tf, api, 'api/dist/main.js')
+    add_fillers(tf, 'api', 1900, 1)
+PYEOF
 }
 
 # --- assemble the artifact payload ------------------------------------------
@@ -79,31 +188,9 @@ PAYLOAD="$STAGE/payload"
 rm -rf "$PAYLOAD"
 mkdir -p "$PAYLOAD"
 
-if [ "$VARIANT" = "traversal" ]; then
-  # normal admin/api packages, but a web tarball with a path traversal entry
-  TREE="$STAGE/tree"
-  build_tree "$TREE"
-  mkdir -p "$PAYLOAD"
-  (cd "$TREE" && tar -czf "$PAYLOAD/admin.tar.gz" admin)
-  (cd "$TREE" && tar -czf "$PAYLOAD/api.tar.gz" api)
-  python3 - "$TREE" "$PAYLOAD/web.tar.gz" <<'PYEOF'
-import sys, tarfile, os
-tree, out = sys.argv[1], sys.argv[2]
-with tarfile.open(out, 'w:gz') as tf:
-    tf.add(os.path.join(tree, 'web'), arcname='web')
-    evil = os.path.join(tree, 'evil-src.txt')
-    with open(evil, 'w') as f:
-        f.write('evil')
-    tf.add(evil, arcname='web/../../evil.txt')
-PYEOF
-else
-  TREE="$STAGE/tree"
-  build_tree "$TREE"
-  if [ "$VARIANT" = "missing-files" ]; then
-    rm -f "$TREE/api/dist/main.js"
-  fi
-  pack_tree "$TREE" "$PAYLOAD"
-fi
+TREE="$STAGE/tree"
+build_tree "$TREE"
+pack_tree "$TREE" "$PAYLOAD" "$VARIANT"
 
 # --- manifest ----------------------------------------------------------------
 ENV="staging"

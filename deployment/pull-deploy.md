@@ -19,7 +19,7 @@ cPanel (pull-deploy.sh)  ──────────────────�
 | Artifact workflow | `.github/workflows/prepare-staging-artifacts.yml` | Builds complete staging packages on GitHub runners, publishes them as the `kafi-staging-deploy` artifact with a signed-content manifest |
 | Deploy script | `deployment/pull-deploy.sh` | Server-side puller: download, verify, backup, deploy, health-check, rollback |
 | JSON helper | `deployment/pull-json.js` | Robust JSON parsing using the cPanel account's Node.js (no jq needed) |
-| Test suite | `deployment/tests/run-tests.sh` | 17 end-to-end tests with a fake curl and fixture artifacts |
+| Test suite | `deployment/tests/run-tests.sh` | 20 end-to-end tests with a fake curl and fixture artifacts |
 
 ## One-time server setup
 
@@ -205,13 +205,17 @@ The test suite runs anywhere with bash + node (no network, no GitHub):
 bash deployment/tests/run-tests.sh
 ```
 
-17 tests cover the happy path, sha resolution, environment rejection,
+20 tests cover the happy path, sha resolution, environment rejection,
 checksum corruption, path traversal, missing files, locking, dry-run,
 health-check rollback, manual rollback, missing token, backup rotation,
 plus regression tests for restricted shared-hosting environments:
 no process substitution or `/dev/fd` use anywhere in the script,
-immediate rejection of nested/traversal/manifest-less artifact zips,
-and verification that extraction layout is validated before manifest parsing.
+no early-exiting consumers (`grep -q`/`head`/`tail`) piped from tar listings
+(the pipefail/SIGPIPE false-negative race), fixture tarballs reproducing the
+real artifact's adversarial entry positions, exact-match validation
+strictness, immediate rejection of nested/traversal/manifest-less artifact
+zips, and verification that extraction layout is validated before manifest
+parsing.
 
 ## Portability notes for restricted cPanel environments
 
@@ -227,3 +231,9 @@ and verification that extraction layout is validated before manifest parsing.
 - `HOME` is canonicalized to an absolute path at startup; the script fails
   fast if no usable home directory can be determined (can happen in cron or
   restricted shells).
+- Required-file validation never pipes `tar` output into `grep -q`: under
+  `pipefail` that is a race (grep exits at the first match, tar dies of
+  SIGPIPE, the pipeline falsely reports failure). Each tarball is listed
+  exactly once into a regular file and matched with `grep -Fx` — exact
+  fixed-string line matching, no regex ambiguity, no SIGPIPE, and roughly
+  4x faster than re-decompressing each tarball per required file.

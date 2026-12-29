@@ -242,12 +242,15 @@ json_field() {
 validate_tarball_paths() {
   local tarball="$1"
   local bad
+  # awk consumes the entire listing (so tar can never SIGPIPE) and caps its
+  # own output at 5 entries — piping to "head" instead would re-introduce an
+  # early-exiting consumer and the same pipefail/SIGPIPE race.
   bad="$(tar -tzf "$tarball" 2>/dev/null | awk '
-    /^\// { print; next }
+    /^\// { if (++c <= 5) print; next }
     {
       n = split($0, parts, "/")
-      for (i = 1; i <= n; i++) if (parts[i] == "..") { print; next }
-    }' | head -n5)"
+      for (i = 1; i <= n; i++) if (parts[i] == "..") { if (++c <= 5) print; next }
+    }')"
   [ -z "$bad" ] || die "Unsafe paths in $(basename "$tarball"): $bad"
 }
 
@@ -372,19 +375,60 @@ verify_checksums() {
   done
 }
 
+# Validate required files inside each package tarball.
+#
+# Never pipe "tar -tzf" into "grep -q": grep exits the moment it finds a
+# match, tar then dies of SIGPIPE while still writing the remaining (tens of
+# thousands of) entries, and under pipefail the pipeline reports failure even
+# though the entry exists — a false negative that depends on archive size,
+# entry position and scheduler timing. Instead, list each tarball exactly
+# once into a regular file (also much faster than decompressing a 30MB+
+# tarball once per required file) and match against that file: reading a
+# regular file cannot SIGPIPE, and grep -Fx does exact fixed-string line
+# matching with no regex metacharacter ambiguity.
 validate_required_files() {
   local dir="$1"
   local errors=""
-  tar -tzf "$dir/web.tar.gz" | grep -q '^web/build/server/index.js$' || errors="$errors web:build/server/index.js"
-  tar -tzf "$dir/web.tar.gz" | grep -q '^web/start.cjs$' || errors="$errors web:start.cjs"
-  tar -tzf "$dir/web.tar.gz" | grep -q '^web/package.json$' || errors="$errors web:package.json"
-  tar -tzf "$dir/web.tar.gz" | grep -q '^web/node_modules/@kafi/ui/package.json$' || errors="$errors web:node_modules/@kafi/ui"
-  tar -tzf "$dir/admin.tar.gz" | grep -q '^admin/index.html$' || errors="$errors admin:index.html"
-  tar -tzf "$dir/admin.tar.gz" | grep -q '^admin/.htaccess$' || errors="$errors admin:.htaccess"
-  tar -tzf "$dir/api.tar.gz" | grep -q '^api/dist/main.js$' || errors="$errors api:dist/main.js"
-  tar -tzf "$dir/api.tar.gz" | grep -q '^api/start.cjs$' || errors="$errors api:start.cjs"
-  tar -tzf "$dir/api.tar.gz" | grep -q '^api/node_modules/@nestjs/core/package.json$' || errors="$errors api:node_modules/@nestjs/core"
-  tar -tzf "$dir/api.tar.gz" | grep -q '^api/node_modules/@kafi/database/package.json$' || errors="$errors api:node_modules/@kafi/database"
+  local pkg list
+
+  # check_entry <archive-relative path> <label used in error output>
+  check_entry() {
+    grep -Fxq -- "$1" "$list" || errors="$errors $pkg:$2"
+  }
+
+  for pkg in web admin api; do
+    list="$WORK_DIR/$pkg.entries"
+    if ! tar -tzf "$dir/$pkg.tar.gz" > "$list.raw" 2>/dev/null; then
+      die "Cannot list contents of $pkg.tar.gz — archive corrupt or unreadable"
+    fi
+    # Normalize a leading './' so archives created with different tar
+    # invocation styles validate identically. Trailing-slash directory
+    # entries and symlink entries appear under their plain path names in
+    # tar listings; the checks below target regular files, so neither
+    # affects correctness.
+    sed 's|^\./||' "$list.raw" > "$list"
+    rm -f "$list.raw"
+
+    case "$pkg" in
+      web)
+        check_entry 'web/build/server/index.js' 'build/server/index.js'
+        check_entry 'web/start.cjs' 'start.cjs'
+        check_entry 'web/package.json' 'package.json'
+        check_entry 'web/node_modules/@kafi/ui/package.json' 'node_modules/@kafi/ui'
+        ;;
+      admin)
+        check_entry 'admin/index.html' 'index.html'
+        check_entry 'admin/.htaccess' '.htaccess'
+        ;;
+      api)
+        check_entry 'api/dist/main.js' 'dist/main.js'
+        check_entry 'api/start.cjs' 'start.cjs'
+        check_entry 'api/node_modules/@nestjs/core/package.json' 'node_modules/@nestjs/core'
+        check_entry 'api/node_modules/@kafi/database/package.json' 'node_modules/@kafi/database'
+        ;;
+    esac
+  done
+
   [ -z "$errors" ] || die "Required files missing from packages:$errors"
   log "Required application files present in all packages"
 }
