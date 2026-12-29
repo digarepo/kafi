@@ -10,7 +10,13 @@ name: Prepare Staging Artifacts
 # bundled, regardless of dependency-hash state. Reproducibility over
 # incremental optimization, per the initial implementation scope.
 
+# NOTE: workflow_dispatch only appears in the Actions UI once this workflow
+# exists on the default branch (main). Until then, the push trigger on dev
+# produces artifacts automatically. Remove the push trigger once this file
+# reaches main — artifact preparation must never deploy anything live.
 on:
+  push:
+    branches: [dev]
   workflow_dispatch:
     inputs:
       ref:
@@ -35,14 +41,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.ref_name }}
           fetch-depth: 1
 
       - name: Note artifact scope
         run: |
-          echo "Building STAGING artifacts from ref '${{ inputs.ref }}' (${{ github.sha }})."
+          echo "Building STAGING artifacts from ref '${{ inputs.ref || github.ref_name }}' (${{ github.sha }})."
           echo "These artifacts are environment-locked to staging and must never reach production."
-          if [ "${{ inputs.ref }}" != "dev" ]; then
+          if [ "${{ inputs.ref || github.ref_name }}" != "dev" ]; then
             echo "::warning::Building a non-dev ref — allowed for testing, but verify intent."
           fi
 
@@ -136,7 +142,7 @@ jobs:
             "environment": "staging",
             "repository": "${{ github.repository }}",
             "sha": "${{ github.sha }}",
-            "ref": "${{ inputs.ref }}",
+            "ref": "${{ inputs.ref || github.ref_name }}",
             "runId": ${{ github.run_id }},
             "runAttempt": ${{ github.run_attempt }},
             "builtAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
