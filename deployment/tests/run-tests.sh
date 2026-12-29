@@ -227,6 +227,66 @@ check "error mentions token" bash -c "echo '$out' | grep -qi token" || t11fail=1
 [ $t11fail -eq 0 ] && end_test_pass || end_test_fail "missing token"
 
 # ===========================================================================
+start_test "regression: script contains no process substitution or /dev/fd use"
+# cPanel/CageFS environments lack /dev/fd, breaking < <(...) constructs.
+# This is a static guard so the construct can never be reintroduced.
+t13fail=0
+# strip comment lines before scanning — comments may mention the constructs
+CODECOPY="$TESTROOT/pull-deploy-codeonly.sh"
+grep -v '^[[:space:]]*#' "$SCRIPT" > "$CODECOPY"
+check_not "no process substitution <( in script" grep -n '<(' "$CODECOPY"
+check_not "no process substitution >( in script" grep -n '>(' "$CODECOPY"
+check_not "no /dev/fd references in script" grep -n '/dev/fd' "$CODECOPY"
+[ $t13fail -eq 0 ] && end_test_pass || end_test_fail "no process substitution"
+
+# ===========================================================================
+start_test "nested zip layout fails immediately with accurate error"
+box="$(setup_sandbox t14 nested-zip)"
+out="$(run_deploy "$box" --run-id 424242 2>&1)"
+rc=$?
+t14fail=0
+check "exits non-zero" test $rc -ne 0 || t14fail=1
+check "error mentions layout or nested" bash -c "echo '$out' | grep -qi 'layout\|nested'" || t14fail=1
+check_not "no misleading manifest/ENOENT downstream error" bash -c "echo '$out' | grep -q 'cannot read'" || t14fail=1
+check "nothing deployed" test ! -f "$box/home/staging.kafitour.com/NEW_MARKER.txt" || t14fail=1
+check "no state recorded" test ! -f "$box/home/deploy-state/last-sha-staging" || t14fail=1
+[ $t14fail -eq 0 ] && end_test_pass || end_test_fail "nested zip layout"
+
+# ===========================================================================
+start_test "zip path traversal entry is rejected before extraction"
+box="$(setup_sandbox t15 zip-traversal)"
+out="$(run_deploy "$box" --run-id 424242 2>&1)"
+rc=$?
+t15fail=0
+check "exits non-zero" test $rc -ne 0 || t15fail=1
+check "error mentions unsafe or layout" bash -c "echo '$out' | grep -qi 'unsafe\|layout'" || t15fail=1
+check "no evil file written" test ! -f "$box/home/evil.txt" || t15fail=1
+check "nothing deployed" test ! -f "$box/home/staging.kafitour.com/NEW_MARKER.txt" || t15fail=1
+[ $t15fail -eq 0 ] && end_test_pass || end_test_fail "zip traversal"
+
+# ===========================================================================
+start_test "missing manifest.json in zip fails with accurate error"
+box="$(setup_sandbox t16 no-manifest)"
+out="$(run_deploy "$box" --run-id 424242 2>&1)"
+rc=$?
+t16fail=0
+check "exits non-zero" test $rc -ne 0 || t16fail=1
+check "error mentions manifest" bash -c "echo '$out' | grep -qi 'manifest'" || t16fail=1
+check "nothing deployed" test ! -f "$box/home/staging.kafitour.com/NEW_MARKER.txt" || t16fail=1
+[ $t16fail -eq 0 ] && end_test_pass || end_test_fail "missing manifest"
+
+# ===========================================================================
+start_test "regression: extraction layout verified before manifest parse"
+# If extraction produced nothing usable, the script must fail at the layout
+# verification step — before any manifest parsing — with the accurate error.
+box="$(setup_sandbox t17 nested-zip)"
+out="$(run_deploy "$box" --run-id 424242 2>&1)"
+t17fail=0
+check_not "no 'Failed to parse manifest' cascade" bash -c "echo '$out' | grep -q 'Failed to parse'" || t17fail=1
+check "layout error appears in output" bash -c "echo '$out' | grep -qi 'Artifact zip\|extraction\|layout'" || t17fail=1
+[ $t17fail -eq 0 ] && end_test_pass || end_test_fail "early layout verification"
+
+# ===========================================================================
 start_test "backup rotation keeps at most 2 generations"
 box="$(setup_sandbox t12)"
 for i in 1 2 3; do

@@ -8,6 +8,9 @@
 #   bad-checksum  manifest checksums do not match the tarballs
 #   traversal     web.tar.gz contains a ../ path entry
 #   missing-files api.tar.gz lacks dist/main.js
+#   nested-zip    zip entries live under a subdirectory (layout mismatch)
+#   zip-traversal zip contains a ../ path entry
+#   no-manifest   valid tarballs but no manifest.json in the zip
 
 set -euo pipefail
 
@@ -133,7 +136,33 @@ EOF
 
 # --- zip the artifact ---------------------------------------------------------
 rm -f "$DEST/artifact.zip"
-(cd "$PAYLOAD" && zip -q -r "$DEST/artifact.zip" .)
+case "$VARIANT" in
+  nested-zip)
+    # entries nested under a subdirectory — not the flat layout the deployer expects
+    NEST="$STAGE/nestwrap"
+    rm -rf "$NEST"
+    mkdir -p "$NEST/deploy-artifacts"
+    cp "$PAYLOAD"/* "$NEST/deploy-artifacts/"
+    (cd "$NEST" && zip -q -r "$DEST/artifact.zip" deploy-artifacts)
+    ;;
+  zip-traversal)
+    python3 - "$PAYLOAD" "$DEST/artifact.zip" <<'PYZIP'
+import sys, zipfile, os
+payload, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, 'w') as zf:
+    for name in sorted(os.listdir(payload)):
+        zf.write(os.path.join(payload, name), name)
+    zf.writestr('../evil.txt', 'evil')
+PYZIP
+    ;;
+  no-manifest)
+    rm -f "$PAYLOAD/manifest.json"
+    (cd "$PAYLOAD" && zip -q -r "$DEST/artifact.zip" .)
+    ;;
+  *)
+    (cd "$PAYLOAD" && zip -q -r "$DEST/artifact.zip" .)
+    ;;
+esac
 
 # --- API response fixtures ----------------------------------------------------
 cat > "$DEST/run.json" <<EOF

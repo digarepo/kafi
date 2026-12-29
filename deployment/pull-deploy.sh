@@ -35,7 +35,26 @@ ARTIFACT_NAME="kafi-staging-deploy"
 EXPECTED_FORMAT_VERSION=1
 EXPECTED_ENVIRONMENT="staging"
 
-HOME_BASE="${KAFI_HOME:-$HOME}"
+HOME_BASE="${KAFI_HOME:-${HOME:-}}"
+
+# Resolve HOME_BASE to an absolute path. Restricted hosting shells (cron,
+# CageFS, some cPanel terminals) may invoke this script with a relative or
+# empty HOME; every downstream path is derived from this, so fail fast here.
+if [ -z "$HOME_BASE" ]; then
+  echo "pull-deploy: neither KAFI_HOME nor HOME is set — cannot determine home directory" >&2
+  exit 1
+fi
+case "$HOME_BASE" in
+  /*) : ;; # already absolute
+  *)
+    if [ -d "$HOME_BASE" ]; then
+      HOME_BASE="$(cd "$HOME_BASE" && pwd)"
+    else
+      echo "pull-deploy: home directory '$HOME_BASE' is not absolute and does not exist" >&2
+      exit 1
+    fi ;;
+esac
+
 WEB_DIR_NAME="${KAFI_WEB_DIR:-staging.kafitour.com}"
 ADMIN_DIR_NAME="${KAFI_ADMIN_DIR:-staging-admin.kafitour.com}"
 API_DIR_NAME="${KAFI_API_DIR:-staging-api.kafitour.com}"
@@ -232,6 +251,48 @@ validate_tarball_paths() {
   [ -z "$bad" ] || die "Unsafe paths in $(basename "$tarball"): $bad"
 }
 
+# Zip entry validation: the artifact zip must be flat (files at the root,
+# no directories, no absolute paths, no traversal). A nested layout means
+# the artifact was packaged differently than this script expects — fail
+# immediately with an accurate error instead of a confusing missing-file
+# cascade later.
+validate_zip_entries() {
+  local zip="$1"
+  local entries bad
+  # unzip -Z1 is zipinfo mode built into unzip itself; fall back to a
+  # standalone zipinfo binary if the build lacks it.
+  if entries="$(unzip -Z1 "$zip" 2>/dev/null)" && [ -n "$entries" ]; then
+    :
+  elif entries="$(zipinfo -1 "$zip" 2>/dev/null)" && [ -n "$entries" ]; then
+    :
+  else
+    die "Cannot list entries in artifact zip — file corrupt or unzip too old"
+  fi
+  # Whitelist: legitimate entries are flat plain filenames (manifest.json,
+  # web/admin/api.tar.gz). Anything else — slashes (nesting), dotfiles,
+  # traversal, absolute paths — is rejected before extraction.
+  bad="$(printf '%s\n' "$entries" | { grep -vE '^[A-Za-z0-9][A-Za-z0-9._-]*$' || true; } | head -n5)"
+  [ -z "$bad" ] || die "Unexpected artifact zip layout — entries must be flat files at the archive root:$(printf '%s\n' "$bad" | tr '\n' ' ')"
+  printf '%s\n' "$entries" | grep -qx 'manifest.json' || die "Artifact zip has no manifest.json at the archive root — layout mismatch"
+}
+
+# After extraction, verify the expected files are actually present before
+# doing anything else. Failing here with a precise message prevents the
+# misleading downstream errors seen when extraction silently mismatches.
+verify_extracted_layout() {
+  local dir="$1"
+  local missing=""
+  [ -f "$dir/manifest.json" ] || missing="$missing manifest.json"
+  [ -f "$dir/web.tar.gz" ] || missing="$missing web.tar.gz"
+  [ -f "$dir/admin.tar.gz" ] || missing="$missing admin.tar.gz"
+  [ -f "$dir/api.tar.gz" ] || missing="$missing api.tar.gz"
+  if [ -n "$missing" ]; then
+    log "Extracted contents: $(ls -la "$dir" 2>&1 | tr '\n' ' ')"
+    die "Artifact extraction incomplete — missing:$missing"
+  fi
+  log "Extracted layout verified: manifest.json + 3 package tarballs present"
+}
+
 # --------------------------------------------------------------------------
 # Manifest validation — parsed with Node, values arrive as sanitized
 # key=value pairs (see pull-json.js) so nothing executable reaches the shell.
@@ -244,7 +305,14 @@ MF_web_sha256="" MF_admin_sha256="" MF_api_sha256=""
 
 parse_manifest() {
   local mf="$1"
-  local key val
+  local key val kv
+  # Write key=value output to a regular file, then read it back. Process
+  # substitution is intentionally not used anywhere in this script: it needs
+  # /dev/fd, which is missing in restricted shared-hosting environments.
+  kv="$WORK_DIR/manifest-kv.txt"
+  if ! node "$JSON_HELPER" manifest "$mf" > "$kv"; then
+    die "Failed to parse manifest.json (node exited non-zero — file may be corrupt)"
+  fi
   while IFS='=' read -r key val; do
     case "$key" in
       formatVersion) MANIFEST_FORMAT="$val" ;;
@@ -258,7 +326,8 @@ parse_manifest() {
       admin_sha256) MF_admin_sha256="$val" ;;
       api_sha256) MF_api_sha256="$val" ;;
     esac
-  done < <(node "$JSON_HELPER" manifest "$mf")
+  done < "$kv"
+  rm -f "$kv"
   [ -n "$MANIFEST_ENV" ] || die "Failed to parse manifest.json"
 }
 
@@ -522,10 +591,12 @@ main() {
     "$API_BASE/repos/$REPO/actions/artifacts/$artifact_id/zip" \
     || die "Artifact download failed"
   [ -s "$WORK_DIR/artifact.zip" ] || die "Downloaded artifact is empty"
+  validate_zip_entries "$WORK_DIR/artifact.zip"
   mkdir -p "$WORK_DIR/pkg"
   unzip -q "$WORK_DIR/artifact.zip" -d "$WORK_DIR/pkg" || die "Failed to unzip artifact"
   rm -f "$WORK_DIR/artifact.zip"
   log "Artifact extracted"
+  verify_extracted_layout "$WORK_DIR/pkg"
 
   # --- Validate everything before touching live directories -----------------
   validate_manifest "$WORK_DIR/pkg/manifest.json"
