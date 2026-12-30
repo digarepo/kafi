@@ -1,0 +1,39 @@
+name: Prepare Staging Artifacts
+
+# Pull-based deployment, staging caller. All build/package logic lives in
+# prepare-artifacts-reusable.yml. Staging artifacts are environment-locked:
+# built only from dev, published as kafi-staging-deploy, deployable only to
+# the staging directories by deployment/pull-deploy.sh.
+#
+# NOTE: workflow_dispatch only appears in the Actions UI once this workflow
+# exists on the default branch (main). Until then, the push trigger on dev
+# produces artifacts automatically. Remove the push trigger once this file
+# reaches main — artifact preparation must never deploy anything live.
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch/ref to build (must be dev)
+        required: true
+        default: dev
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-staging-artifacts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/prepare-artifacts-reusable.yml
+    with:
+      environment: staging
+      ref: ${{ inputs.ref || github.ref_name }}
+      required_branch: dev
+      api_url: https://staging-api.kafitour.com
+      enable_analytics: false
+      artifact_name: kafi-staging-deploy

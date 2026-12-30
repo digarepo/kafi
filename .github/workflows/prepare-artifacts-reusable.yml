@@ -1,0 +1,196 @@
+name: Prepare Deployment Artifacts (reusable)
+
+# Shared build/package/publish logic for pull-based deployment artifacts.
+# Called by prepare-staging-artifacts.yml (dev) and
+# prepare-production-artifacts.yml (main) with environment-specific inputs.
+# Never deploys anything — artifacts are pulled server-side by
+# deployment/pull-deploy.sh over outbound HTTPS.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+        description: Deployment environment name (staging | production)
+      ref:
+        required: true
+        type: string
+        description: Branch/ref to build
+      required_branch:
+        required: true
+        type: string
+        description: Only this branch may produce artifacts for this environment
+      api_url:
+        required: true
+        type: string
+        description: Public API URL baked into the frontend builds
+      enable_analytics:
+        required: true
+        type: boolean
+        description: Whether to include the GA4 measurement id in the web build
+      artifact_name:
+        required: true
+        type: string
+        description: Name of the published workflow artifact
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+
+    steps:
+      - name: Enforce branch provenance
+        run: |
+          if [ "${{ inputs.ref }}" != "${{ inputs.required_branch }}" ]; then
+            echo "::error::${{ inputs.environment }} artifacts must originate from the '${{ inputs.required_branch }}' branch, not '${{ inputs.ref }}'. Refusing to build."
+            exit 1
+          fi
+          echo "Building ${{ inputs.environment }} artifacts from '${{ inputs.ref }}' — branch provenance ok."
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      # The manifest must record the commit that is actually being built.
+      # github.sha reflects the triggering context (the dispatch dropdown
+      # branch), which can differ from inputs.ref — the checked-out HEAD is
+      # the only truthful source.
+      - name: Record built commit
+        id: built
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Mirrors the env-file logic of the SSH-based deploy.yml exactly:
+      # same api url input, same GA4 id gated behind enable_analytics.
+      - name: Write frontend env files
+        run: |
+          echo "VITE_API_URL=${{ inputs.api_url }}" > apps/web/.env.production
+          if [ "${{ inputs.enable_analytics }}" = "true" ]; then
+            echo "VITE_GA4_MEASUREMENT_ID=G-CZGQTYBLBZ" >> apps/web/.env.production
+          fi
+          echo "VITE_API_URL=${{ inputs.api_url }}" > apps/admin/.env.production
+
+      - name: Build all deployable apps
+        run: npx nx run-many -t build
+
+      # -----------------------------------------------------------
+      # Package web (react-router SSR) — mirrors deploy.yml packaging,
+      # but always bundles node_modules for a complete artifact.
+      # -----------------------------------------------------------
+      - name: Package web
+        run: |
+          npm pack ./packages/ui
+          mkdir -p deploy/web
+          UI_PACKAGE=$(ls kafi-ui-*.tgz)
+          cp apps/web/package.json deploy/web/
+          cp "$UI_PACKAGE" deploy/web/
+          node deployment/prepare-package-json.mjs deploy/web/package.json "$UI_PACKAGE"
+          cp deployment/react-router/server.js deploy/web/
+          cp deployment/react-router/start.cjs deploy/web/
+          cp -R apps/web/build deploy/web/
+          cp -R apps/web/public deploy/web/
+          mkdir deploy/web/tmp
+          mkdir -p deploy-artifacts
+          (cd deploy/web && npm install --omit=dev --no-audit --no-fund)
+          test -d deploy/web/node_modules/@kafi/ui
+          tar -czf deploy-artifacts/web.tar.gz -C deploy web
+          test -f deploy/web/build/server/index.js
+
+      # Admin is a static SPA (ssr:false) — build/client plus .htaccess
+      # fallback; no node_modules, no restart needed.
+      - name: Package admin
+        run: |
+          mkdir -p deploy/admin deploy-artifacts
+          cp -R apps/admin/build/client/. deploy/admin/
+          cp deployment/spa/.htaccess deploy/admin/
+          test -f deploy/admin/index.html
+          tar -czf deploy-artifacts/admin.tar.gz -C deploy admin
+
+      - name: Package api
+        run: |
+          npm pack ./database
+          mkdir -p deploy/api deploy-artifacts
+          cp apps/api/package.json deploy/api/
+          DATABASE_PACKAGE=$(ls kafi-database-*.tgz)
+          cp "$DATABASE_PACKAGE" deploy/api/
+          cp deployment/api/start.cjs deploy/api/
+          cp -R apps/api/dist deploy/api/
+          node deployment/prepare-package-json.mjs deploy/api/package.json "$DATABASE_PACKAGE" database
+          mkdir deploy/api/tmp
+          (cd deploy/api && npm install --omit=dev --no-audit --no-fund)
+          test -d deploy/api/node_modules/@kafi/database
+          test -d deploy/api/node_modules/@nestjs/core
+          tar -czf deploy-artifacts/api.tar.gz -C deploy api
+          test -f deploy/api/dist/main.js
+
+      - name: Scan artifacts for accidentally included secrets
+        run: |
+          set -e
+          mkdir -p /tmp/scan && cd /tmp/scan
+          for pkg in web admin api; do
+            tar -tzf "$GITHUB_WORKSPACE/deploy-artifacts/$pkg.tar.gz" | \
+              grep -Ei '(^|/)\.env($|\.)|id_rsa|\.pem$|\.key$|secrets?\.(json|ya?ml)$' \
+              | grep -vE '\.env\.production\.example|\.env\.example' \
+              && { echo "::error::Potential secret file found in $pkg.tar.gz"; exit 1; } \
+              || echo "$pkg.tar.gz clean"
+          done
+
+      - name: Generate deployment manifest
+        run: |
+          cd deploy-artifacts
+          checksum() { sha256sum "$1" | cut -d' ' -f1; }
+          bytes() { stat -c%s "$1"; }
+          cat > manifest.json <<EOF
+          {
+            "formatVersion": 1,
+            "environment": "${{ inputs.environment }}",
+            "repository": "${{ github.repository }}",
+            "sha": "${{ steps.built.outputs.sha }}",
+            "ref": "${{ inputs.ref }}",
+            "runId": ${{ github.run_id }},
+            "runAttempt": ${{ github.run_attempt }},
+            "builtAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "packages": {
+              "web":   { "file": "web.tar.gz",   "sha256": "$(checksum web.tar.gz)",   "bytes": $(bytes web.tar.gz) },
+              "admin": { "file": "admin.tar.gz", "sha256": "$(checksum admin.tar.gz)", "bytes": $(bytes admin.tar.gz) },
+              "api":   { "file": "api.tar.gz",   "sha256": "$(checksum api.tar.gz)",   "bytes": $(bytes api.tar.gz) }
+            }
+          }
+          EOF
+          cat manifest.json
+
+      - name: Publish deployment artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: deploy-artifacts/
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Summary
+        run: |
+          echo "## ${{ inputs.environment }} artifacts ready" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Run ID: \`${{ github.run_id }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- SHA: \`${{ steps.built.outputs.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Artifact: \`${{ inputs.artifact_name }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo 'Deploy on cPanel with:' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "~/kafi-deploy/pull-deploy.sh --env ${{ inputs.environment }} --run-id ${{ github.run_id }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
